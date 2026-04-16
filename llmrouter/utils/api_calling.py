@@ -40,6 +40,12 @@ def _count_tokens(text: Optional[str]) -> int:
 
     return len(_gpt2_tokenizer.encode(text))
 
+def adapt_model_name_for_service(model_name: str, service: str) -> str:
+    if service == "OpenRouter":
+        return f"openrouter/{model_name}"
+    else:
+        return f"openai/{model_name}"
+    
 
 def _parse_api_keys(api_keys_env: Optional[str] = None) -> Union[Dict[str, List[str]], List[str]]:
     """
@@ -351,7 +357,7 @@ def call_api(
             
             # Make API call using LiteLLM completion directly
             # Format: openai/{api_name} tells LiteLLM to use OpenAI-compatible client
-            model_for_litellm = f"openai/{req['api_name']}"
+            model_for_litellm = adapt_model_name_for_service(req['api_name'], service)
 
             # Build messages list with optional system prompt
             messages = []
