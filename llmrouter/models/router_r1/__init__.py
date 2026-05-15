@@ -1,3 +1,3 @@
-from .router import RouterR1
+from .router import RouterR1, RoutingPool
 
-__all__ = ["RouterR1"]
+__all__ = ["RouterR1", "RoutingPool"]

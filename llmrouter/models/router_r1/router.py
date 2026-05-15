@@ -1,10 +1,12 @@
+from multiprocessing.pool import ThreadPool
 import os
 import re
 import copy
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import torch
 import torch.nn as nn
+from tqdm import tqdm
 from transformers import AutoTokenizer, AutoConfig
 
 from llmrouter.models.router_r1.prompt_pool import *
@@ -46,7 +48,6 @@ def _get_api_key_from_env():
 
     # Single key
     return api_keys
-
 
 def _get_tensor_parallel_size(model_id: str) -> int:
     """Infer a safe tensor_parallel_size based on visible GPUs and model heads.
@@ -107,6 +108,40 @@ def _get_tensor_parallel_size(model_id: str) -> int:
     )
     return 1
 
+class RoutingPool:
+    """"""
+    def access_routing_pool(self, queries: list[str]):
+        task_args = []
+        for q_id, single_query in enumerate(queries):
+            target_agent = single_query.split(":")[0].strip().lower()
+            query_text = single_query.split(":")[1]
+            agent_name = self.check_agent_name(target_agent=target_agent)
+            task_args.append((q_id, query_text, agent_name))
+
+        ret = []
+        with ThreadPool(10) as p:
+            for r in tqdm(p.imap_unordered(self.request_task, task_args), total=len(task_args), desc="Processing", ncols=100):
+                ret.append(r)
+
+        ret.sort(key=lambda x: x[0], reverse=False)
+        resp = []
+        completion_tokens_list = []
+        for _, response, completion_tokens in ret:
+            resp.append(response)
+            completion_tokens_list.append(completion_tokens)
+
+        return {"result": resp, "completion_tokens_list": completion_tokens_list}
+
+    def request_task(self, data):
+        raise NotImplementedError("Should be defined in a subclass")
+
+    def check_agent_name(self, target_agent: str):
+        raise NotImplementedError("Should be defined in a subclass")
+
+    def llm_generate(self, prompt: str, max_tokens: int, stop: list[str]) -> str:
+        raise NotImplementedError("Should be defined in a subclass")
+
+
 class RouterR1(MetaRouter):
     """
     Router-R1
@@ -122,7 +157,7 @@ class RouterR1(MetaRouter):
         - API Base: API_BASE
     """
 
-    def __init__(self, yaml_path: str):
+    def __init__(self, yaml_path: str, routing_pool: RoutingPool):
         """
         Args:
             yaml_path (str):
@@ -154,6 +189,9 @@ class RouterR1(MetaRouter):
                 "  2. Set environment variable: export API_KEYS='your-api-key'"
             )
 
+        self.routing_pool = routing_pool
+
+
     @staticmethod
     def get_query(text: str) -> Optional[str]:
         pattern = re.compile(r"<search>(.*?)</search>", re.DOTALL)
@@ -161,19 +199,17 @@ class RouterR1(MetaRouter):
         return matches[-1] if matches else None
 
     @staticmethod
-    def route(query: str, api_base: str, api_key: str) -> str:
-        try:
-            from llmrouter.models.router_r1.route_service import access_routing_pool
-        except ImportError as e:
-            raise ImportError(
-                "RouterR1 requires the optional dependency `openai` (used in `route_service.py`). "
-                "Install it with: `pip install openai`."
-            ) from e
+    def route(query: str, pool: RoutingPool) -> str:
+        # try:
+        #     from llmrouter.models.router_r1.route_service import access_routing_pool
+        # except ImportError as e:
+        #     raise ImportError(
+        #         "RouterR1 requires the optional dependency `openai` (used in `route_service.py`). "
+        #         "Install it with: `pip install openai`."
+        #     ) from e
 
-        ret = access_routing_pool(
+        ret = pool.access_routing_pool(
             queries=[query],
-            api_base=api_base,
-            api_key=api_key,
         )
         return ret["result"][0]
 
@@ -196,39 +232,52 @@ class RouterR1(MetaRouter):
             question += "?"
 
         try:
-            from vllm import LLM, SamplingParams
+            # XXX theirs
+            # from vllm import LLM, SamplingParams
+            # XXX ours
+            # from mlx_lm import load, generate
+            from vllm_mlx.models import MLXLanguageModel
         except ImportError as e:
             raise ImportError(
                 "RouterR1 requires the optional dependency `vllm`. Install it with: `pip install vllm`."
             ) from e
 
-        if not torch.cuda.is_available():
-            raise RuntimeError("RouterR1 currently requires CUDA (vLLM GPU runtime).")
+        # XXX theirs
+        # if not torch.cuda.is_available():
+        #     raise RuntimeError("RouterR1 currently requires CUDA (vLLM GPU runtime).")
 
         # Model path and tokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.model_id, trust_remote_code=True)
+        
+        # XXX theirs
+        # tokenizer = AutoTokenizer.from_pretrained(self.model_id, trust_remote_code=True)
+        # llm = LLM(model=self.model_id, dtype="float16", tensor_parallel_size=tensor_parallel_size)
+        # XXX ours
+        llm = MLXLanguageModel(self.model_id)
+        llm.load()
 
         # Choose tensor_parallel_size based on visible GPUs and model heads.
         tensor_parallel_size = _get_tensor_parallel_size(self.model_id)
-        llm = LLM(model=self.model_id, dtype="float16", tensor_parallel_size=tensor_parallel_size)
 
         curr_route_template = '\n{output_text}\n<information>{route_results}</information>\n'
 
         # Initial prompt
+        prompt: str
         if self.model_id.lower().find("qwen") != -1:
-            prompt = PROMPT_TEMPLATE_QWEN.format_map({"question": question})
+            prompt = PROMPT_TEMPLATE_ALT.format_map({"question": question})
         else:
             prompt = PROMPT_TEMPLATE_LLAMA.format_map({"question": question})
-        if tokenizer.chat_template:
-            prompt = tokenizer.apply_chat_template([{"role": "user", "content": prompt}], add_generation_prompt=True,
+        # if llm.tokenizer.chat_template:
+        if True:
+            prompt = llm.tokenizer.apply_chat_template([{"role": "user", "content": prompt}], add_generation_prompt=True,
                                                 tokenize=False)
 
         # Sampling configuration
-        sampling_params = SamplingParams(
-            temperature=1.0,
-            max_tokens=1024,
-            stop=["</search>", "</answer>"]
-        )
+        # XXX theirs: we don't use
+        # sampling_params = SamplingParams(
+        #     temperature=1.0,
+        #     max_tokens=1024,
+        #     stop=["</search>", "</answer>"]
+        # )
 
         # Token tracking
         total_prompt_tokens = 0
@@ -241,23 +290,51 @@ class RouterR1(MetaRouter):
         all_output = ""
 
         while True:
-            if cnt > 4:
+            if cnt > 8:
                 break
 
             # Generate with vLLM and track tokens
-            outputs = llm.generate(prompt, sampling_params=sampling_params)
-            output = outputs[0]
-            output_text = output.outputs[0].text
+            # XXX theirs
+            # outputs = llm.generate(prompt, sampling_params=sampling_params)
+            # output = outputs[0]
+            # output_text = output.outputs[0].text
+            # XXX ours
+            # output_text = llm.generate(prompt=prompt, verbose=True, max_tokens=1024, stop=["</search>", "</answer>"])
+            # generation_output = llm.generate(
+            #     prompt,
+            #     verbose=True,
+            #     max_tokens=1024,
+            #     # XXX: is ignored
+            #     stop=["</search>", "</answer>"]
+            # )
+            # output_text = generation_output.text
+            output_text = self.routing_pool.llm_generate(
+                prompt=str(prompt),
+                max_tokens=1024,
+                stop=["</search>", "</answer>"]
+            )
 
-            # Track vLLM tokens
-            # vLLM returns prompt_token_ids and output token count
-            if hasattr(output, 'prompt_token_ids'):
-                prompt_tokens = len(output.prompt_token_ids)
-                total_prompt_tokens += prompt_tokens
+            # XXX if our dear LLM was not capable of reacting to stop
+            # sequences, we'd do this.
+            # I encountered with this limitation while working with
+            # Apple's mlx-lm library (since a mac can't run vLLM),
+            # which does not implement stop sequences.
 
-            # Count completion tokens
-            completion_tokens = len(tokenizer.encode(output_text))
-            total_completion_tokens += completion_tokens
+            # for tag in ["</search>", "</answer>"]:
+            #     if tag in output_text:
+            #         output_text = output_text.split(tag)[0] + tag
+            #         break
+
+            # XXX
+            # # Track vLLM tokens
+            # # vLLM returns prompt_token_ids and output token count
+            # if hasattr(output, 'prompt_token_ids'):
+            #     prompt_tokens = len(output.prompt_token_ids)
+            #     total_prompt_tokens += prompt_tokens
+
+            # # Count completion tokens
+            # completion_tokens = len(tokenizer.encode(output_text))
+            # total_completion_tokens += completion_tokens
 
             if output_text.find("<answer>") != -1:
                 STOP = True
@@ -271,11 +348,9 @@ class RouterR1(MetaRouter):
             if tmp_query:
                 # Call access_routing_pool directly to get token information
                 try:
-                    from llmrouter.models.router_r1.route_service import access_routing_pool
-                    route_result_dict = access_routing_pool(
+                    # from llmrouter.models.router_r1.route_service import access_routing_pool
+                    route_result_dict = self.routing_pool.access_routing_pool(
                         queries=[tmp_query],
-                        api_base=self.api_base,
-                        api_key=self.api_key,
                     )
                     # Extract response text and tokens
                     route_results = route_result_dict["result"][0]
@@ -287,7 +362,7 @@ class RouterR1(MetaRouter):
                 except Exception as e:
                     print(f"Warning: Failed to track routing tokens: {e}")
                     # Fallback to old route method
-                    route_results = self.route(tmp_query, api_base=self.api_base, api_key=self.api_key)
+                    route_results = self.route(tmp_query, self.routing_pool)
             else:
                 route_results = ''
 

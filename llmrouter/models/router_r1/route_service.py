@@ -170,6 +170,7 @@ def access_routing_pool(queries, api_base, api_key):
     for q_id, single_query in enumerate(queries):
         target_llm = single_query.split(":")[0].strip().lower()
         query_text = single_query.split(":")[1]
+        # LLM_NAME, TAU = check_llm_name(target_llm=target_llm)
         LLM_NAME, TAU = check_llm_name(target_llm=target_llm)
         task_args.append((q_id, query_text, TAU, LLM_NAME, api_base, api_key))
 
